@@ -13,6 +13,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import subprocess
 import time
 import traceback
@@ -215,23 +216,41 @@ def check_log_sizes():
     return results
 
 
+PORT_GRACE_S = 30  # a service restarted on purpose takes ~11 s to listen again (data-http)
+
+
+def _listening():
+    return subprocess.run(["ss", "-tlnH"], capture_output=True, text=True, timeout=5).stdout
+
+
+def _open(port, listening):
+    return re.search(rf":{port}\s", listening) is not None
+
+
 def check_ports():
-    """Check that expected ports are listening."""
+    """Check that expected ports are listening.
+
+    A port found closed is probed again every 2 s for up to PORT_GRACE_S before it is CRIT: a
+    deliberate restart (a deploy) leaves it closed for several seconds, and a single probe landing in
+    that window is not an outage. A port that stays closed past the grace is reported as before."""
     results = []
     try:
-        out = subprocess.run(
-            ["ss", "-tlnp"],
-            capture_output=True, text=True, timeout=5
-        )
-        listening = out.stdout
+        listening = _listening()
     except Exception as e:
         return [check_failed("ports", e)]
 
     for port in CONFIG["ports"]:
-        if f":{port}" in listening:
+        deadline = time.time() + PORT_GRACE_S
+        while not _open(port, listening) and time.time() < deadline:
+            time.sleep(2)
+            try:
+                listening = _listening()
+            except Exception as e:
+                return [result("ports", WARN, f"cannot run ss: {e}")]
+        if _open(port, listening):
             results.append(result(f"port:{port}", OK, "listening"))
         else:
-            results.append(result(f"port:{port}", CRIT, "not listening"))
+            results.append(result(f"port:{port}", CRIT, f"not listening after {PORT_GRACE_S} s"))
     return results
 
 
