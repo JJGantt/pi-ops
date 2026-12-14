@@ -55,16 +55,30 @@ def check_failed(name, e):
 # Check implementations
 # ---------------------------------------------------------------------------
 
+UNIT_GRACE_S = 30  # pull-repos restarts a unit on every push to its repo; stop+start takes ~1 s
+
+
+def _unit_state(svc):
+    return subprocess.run(
+        ["systemctl", "is-active", svc], capture_output=True, text=True, timeout=5
+    ).stdout.strip()
+
+
 def check_services():
-    """Check systemctl is-active for each configured service."""
+    """Check systemctl is-active for each configured service.
+
+    A unit found in any state but active is read again every 2 s for up to UNIT_GRACE_S before it
+    is reported: a deliberate restart (pull-repos after a push, a deploy) passes through
+    deactivating/inactive/activating, and a tick landing in that second is not an outage. A unit
+    still not active past the grace is reported with the state it is stuck in."""
     results = []
     for svc in CONFIG["services"]:
         try:
-            out = subprocess.run(
-                ["systemctl", "is-active", svc],
-                capture_output=True, text=True, timeout=5
-            )
-            state = out.stdout.strip()
+            state = _unit_state(svc)
+            deadline = time.time() + UNIT_GRACE_S
+            while state != "active" and time.time() < deadline:
+                time.sleep(2)
+                state = _unit_state(svc)
         except Exception as e:
             results.append(check_failed(f"svc:{svc}", e))
             continue
@@ -72,9 +86,9 @@ def check_services():
         if state == "active":
             results.append(result(f"svc:{svc}", OK, "active"))
         elif state == "activating":
-            results.append(result(f"svc:{svc}", WARN, "activating"))
+            results.append(result(f"svc:{svc}", WARN, f"activating after {UNIT_GRACE_S} s"))
         else:
-            results.append(result(f"svc:{svc}", CRIT, state))
+            results.append(result(f"svc:{svc}", CRIT, f"{state} after {UNIT_GRACE_S} s"))
     return results
 
 
