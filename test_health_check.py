@@ -1,0 +1,88 @@
+"""Run: .venv/bin/python -m unittest test_health_check"""
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+try:
+    import ops_report  # noqa: F401
+except ImportError:
+    sys.modules["ops_report"] = types.SimpleNamespace(report=None, occurrence=None, install=None)
+
+import health_check as hc
+
+
+def fake_proc(root, procs):
+    (root / "meminfo").write_text("MemTotal: 4096000 kB\nMemAvailable: 1048576 kB\n")
+    (root / "vmstat").write_text("pswpin 10\npswpout 20\n")
+    for pid, name, args, cgroup, swap_mb, anon_mb in procs:
+        d = root / str(pid)
+        d.mkdir()
+        (d / "status").write_text(f"Name:\t{name}\nRssAnon:\t{anon_mb * 1024} kB\nVmSwap:\t{swap_mb * 1024} kB\n")
+        (d / "cmdline").write_text("\0".join(args) + "\0")
+        (d / "cgroup").write_text(f"0::{cgroup}\n")
+
+
+class MemoryHolders(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.root = Path(t.name)
+
+    def test_sums_per_unit_largest_first_and_names_the_script_not_the_arguments(self):
+        fake_proc(self.root, [
+            (1, "node", ["node", "/x/dist/mcp.js", "--token=SECRET"], "/system.slice/voice-worker.service", 100, 5),
+            (2, "node", ["node", "/x/other.js"], "/system.slice/voice-worker.service", 150, 5),
+            (3, "claude", ["claude"], "/system.slice/pi-desk.service/s/hub-root-1", 200, 300),
+        ])
+        got = hc.memory_holders(self.root, sample_s=0)
+        self.assertEqual(got["by_unit"], ["250 MB swapped, 10 MB resident: voice-worker.service",
+                                          "200 MB swapped, 300 MB resident: hub-root-1"])
+        self.assertEqual(got["by_process"][0], "200 MB swapped, 300 MB resident: claude (pid 3, hub-root-1)")
+        self.assertIn("node mcp.js (pid 1", got["by_process"][2])
+        self.assertNotIn("SECRET", str(got))
+        self.assertEqual((got["mem_available_mb"], got["swap_pages_in_out"]), (1024, [0, 0]))
+
+    def test_a_process_that_exited_or_has_no_memory_is_no_failure(self):
+        fake_proc(self.root, [(1, "a", ["a"], "/u", 1, 1)])
+        (self.root / "2").mkdir()                                    # gone while listing
+        (self.root / "1" / "status").write_text("Name:\tkthread\n")  # a kernel thread: no Vm lines
+        self.assertEqual(hc.memory_holders(self.root, sample_s=0)["by_unit"], ["0 MB swapped, 0 MB resident: u"])
+
+    def test_reads_this_machine(self):
+        self.assertTrue(hc.memory_holders(sample_s=0)["by_process"])
+
+
+class Report(unittest.TestCase):
+    def run_main(self, finding, holders):
+        sent = []
+        with mock.patch.object(hc, "run_all_checks", lambda: [finding]), \
+             mock.patch.object(hc, "memory_holders", holders), \
+             mock.patch.object(hc, "log_metrics"), mock.patch.object(hc, "save_state"), \
+             mock.patch.object(hc, "load_state", dict), mock.patch.object(sys, "argv", ["health_check.py"]), \
+             mock.patch("builtins.print"), \
+             mock.patch.multiple(hc.ops, install=lambda **k: None,
+                                 report=lambda m, context=None, stack=None: sent.append((m, context))):
+            hc.main()
+        return sent
+
+    def test_a_swap_finding_carries_the_holders_and_an_unchanged_message(self):
+        f = hc.result("swap", hc.WARN, "86.4% used (1769 / 2048 MB)")
+        self.assertEqual(self.run_main(f, lambda: {"by_unit": ["x"]}),
+                         [("swap [WARN]: 86.4% used (1769 / 2048 MB)", {"by_unit": ["x"]})])
+
+    def test_another_finding_does_not(self):
+        f = hc.result("disk", hc.CRIT, "91%")
+        self.assertEqual(self.run_main(f, lambda: self.fail("gathered")), [("disk [CRIT]: 91%", None)])
+
+    def test_failing_to_gather_is_reported_and_the_finding_still_goes_out(self):
+        def broken():
+            raise OSError("no /proc")
+        sent = self.run_main(hc.result("swap", hc.CRIT, "96%"), broken)
+        self.assertEqual([m for m, _ in sent], ["check swap holders failed: OSError: no /proc", "swap [CRIT]: 96%"])
+
+
+if __name__ == "__main__":
+    unittest.main()

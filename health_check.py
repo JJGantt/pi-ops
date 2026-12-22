@@ -138,6 +138,70 @@ def check_swap():
     return [result("swap", OK, detail)]
 
 
+def _kb(text, key):
+    m = re.search(rf"^{key}:\s+(\d+)", text, re.M)
+    return int(m.group(1)) if m else 0
+
+
+def _swap_pages(proc):
+    v = dict(line.split() for line in (proc / "vmstat").read_text().splitlines())
+    return int(v["pswpin"]), int(v["pswpout"])
+
+
+def memory_holders(proc=Path("/proc"), limit=12, sample_s=1.0):
+    """What holds the Pi's memory now: the context of a swap or memory finding.
+
+    By the time anyone looks, the sessions may be parked and the holders gone. Swap and anonymous
+    resident memory are summed per cgroup (a systemd unit, or one Claude session) and listed for the
+    largest processes, by name and script only, since a full command line can carry a secret. Pages
+    moving in and out over sample_s tell cold swap (0) from thrashing."""
+    groups, procs = {}, []
+    for d in proc.iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            status = (d / "status").read_text()
+            args = (d / "cmdline").read_text(errors="replace").split("\0")
+            cgroup = (d / "cgroup").read_text().strip().rsplit("/", 1)[-1] or "/"
+        except OSError:
+            continue  # exited while listing
+        swap, anon = _kb(status, "VmSwap") // 1024, _kb(status, "RssAnon") // 1024
+        g = groups.setdefault(cgroup, [0, 0])
+        g[0] += swap
+        g[1] += anon
+        script = next((Path(a).name for a in args[1:] if re.fullmatch(r"\S+\.(js|mjs|cjs|py|sh)", a)), "")
+        name = re.search(r"^Name:\s+(.*)$", status, re.M).group(1)
+        procs.append((swap, anon, f"{name} {script}".strip(), int(d.name), cgroup))
+    before = _swap_pages(proc)
+    time.sleep(sample_s)
+    after = _swap_pages(proc)
+
+    def line(swap, anon, what):
+        return f"{swap} MB swapped, {anon} MB resident: {what}"
+
+    top = sorted(groups.items(), key=lambda kv: -kv[1][0])[:limit]
+    return {
+        "mem_available_mb": _kb((proc / "meminfo").read_text(), "MemAvailable") // 1024,
+        "swap_pages_in_out": [after[0] - before[0], after[1] - before[1]],
+        "by_unit": [line(s, a, g) for g, (s, a) in top],
+        "by_process": [line(s, a, f"{n} (pid {pid}, {g})") for s, a, n, pid, g in
+                       sorted(procs, reverse=True)[:limit]],
+    }
+
+
+def finding_context(r):
+    """What a finding's report carries beside its message. Failing to gather it never costs the finding."""
+    if r["name"] not in ("swap", "memory"):
+        return None
+    try:
+        context = memory_holders()
+        print(json.dumps(context, indent=1))
+        return context
+    except Exception as e:
+        check_failed(f"{r['name']} holders", e)
+        return None
+
+
 def check_disk():
     """Check root filesystem usage."""
     st = os.statvfs("/")
@@ -550,7 +614,7 @@ def main():
             if r["name"] == "temperature" and r["severity"] == WARN:
                 ops.occurrence(message)
             else:
-                ops.report(message)
+                ops.report(message, context=finding_context(r))
 
     # Send batched alert
     if alerts or recoveries:
