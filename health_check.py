@@ -148,13 +148,19 @@ def _swap_pages(proc):
     return int(v["pswpin"]), int(v["pswpout"])
 
 
-def memory_holders(proc=Path("/proc"), limit=12, sample_s=1.0):
+def _used_mb(path):
+    st = os.statvfs(path)
+    return (st.f_blocks - st.f_bfree) * st.f_frsize >> 20
+
+
+def memory_holders(proc=Path("/proc"), limit=12, sample_s=1.0, tmp="/tmp"):
     """What holds the Pi's memory now: the context of a swap or memory finding.
 
     By the time anyone looks, the sessions may be parked and the holders gone. Swap and anonymous
     resident memory are summed per cgroup (a systemd unit, or one Claude session) and listed for the
     largest processes, by name and script only, since a full command line can carry a secret. Pages
-    moving in and out over sample_s tell cold swap (0) from thrashing."""
+    moving in and out over sample_s tell cold swap (0) from thrashing. /tmp is a tmpfs, so its files
+    are memory and swap that no process is charged for; deleted files still held open count too."""
     groups, procs = {}, []
     for d in proc.iterdir():
         if not d.name.isdigit():
@@ -182,6 +188,7 @@ def memory_holders(proc=Path("/proc"), limit=12, sample_s=1.0):
     top = sorted(groups.items(), key=lambda kv: -kv[1][0])[:limit]
     return {
         "mem_available_mb": _kb((proc / "meminfo").read_text(), "MemAvailable") // 1024,
+        "tmp_used_mb": _used_mb(tmp),
         "swap_pages_in_out": [after[0] - before[0], after[1] - before[1]],
         "by_unit": [line(s, a, g) for g, (s, a) in top],
         "by_process": [line(s, a, f"{n} (pid {pid}, {g})") for s, a, n, pid, g in

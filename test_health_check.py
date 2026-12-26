@@ -51,6 +51,13 @@ class MemoryHolders(unittest.TestCase):
         (self.root / "1" / "status").write_text("Name:\tkthread\n")  # a kernel thread: no Vm lines
         self.assertEqual(hc.memory_holders(self.root, sample_s=0)["by_unit"], ["0 MB swapped, 0 MB resident: u"])
 
+    def test_what_tmp_holds_is_named_since_no_process_is_charged_for_it(self):
+        fake_proc(self.root, [(1, "a", ["a"], "/u", 1, 1)])
+        fs = types.SimpleNamespace(f_blocks=1000, f_bfree=200, f_frsize=1 << 20)
+        with mock.patch.object(hc.os, "statvfs", return_value=fs) as statvfs:
+            self.assertEqual(hc.memory_holders(self.root, sample_s=0)["tmp_used_mb"], 800)
+        statvfs.assert_called_once_with("/tmp")
+
     def test_reads_this_machine(self):
         self.assertTrue(hc.memory_holders(sample_s=0)["by_process"])
 
