@@ -198,10 +198,12 @@ def memory_holders(proc=Path("/proc"), limit=12, sample_s=1.0, tmp="/tmp"):
 
 def finding_context(r):
     """What a finding's report carries beside its message. Failing to gather it never costs the finding."""
-    if r["name"] not in ("swap", "memory"):
+    if r["name"] not in ("swap", "memory", "oom-kill"):
         return None
     try:
         context = memory_holders()
+        if r["name"] == "oom-kill":
+            context["killed"] = oom_victims()
         print(json.dumps(context, indent=1))
         return context
     except Exception as e:
@@ -279,6 +281,42 @@ def check_power():
     if n > seen:
         return [result("power", WARN, f"{n - seen} under-voltage event(s) since the last check, {n} this boot")]
     return [result("power", OK, f"throttled=0x{thr:x}")]
+
+
+OOM_SEEN = Path(os.path.expanduser("~/data/ops/oom-kills-seen"))
+
+
+def check_oom_kills(proc=Path("/proc")):
+    """Processes the kernel killed for memory since the last check: a tool server or a build that dies
+    this way leaves no other report. Counted from the kernel's own counter, which includes kills inside
+    one session's memory limit, against the count already reported (kept per boot id in OOM_SEEN)."""
+    try:
+        vmstat = dict(line.split() for line in (proc / "vmstat").read_text().splitlines())
+        n = int(vmstat["oom_kill"])
+        boot = (proc / "sys/kernel/random/boot_id").read_text().strip()
+    except Exception as e:
+        return [check_failed("oom-kill", e)]
+    seen = 0
+    try:
+        b, c = OOM_SEEN.read_text().split()
+        seen = int(c) if b == boot else 0
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        check_failed("oom-kill count", e)
+    if n <= seen:
+        return [result("oom-kill", OK, f"{n} this boot")]
+    if not DRY_RUN:
+        OOM_SEEN.parent.mkdir(parents=True, exist_ok=True)
+        OOM_SEEN.write_text(f"{boot} {n}\n")
+    return [result("oom-kill", WARN, f"{n - seen} process(es) killed for memory since the last check, {n} this boot")]
+
+
+def oom_victims(limit=5):
+    """The kernel's lines for the latest kills: which process, and which unit or session it was in."""
+    log = subprocess.run(["journalctl", "-k", "-b", "-q", "--no-pager", "-g", "oom-kill:|Killed process"],
+                         capture_output=True, text=True, timeout=15).stdout
+    return [ln[:400] for ln in log.splitlines()[-2 * limit:]]
 
 
 def check_log_sizes():
@@ -467,6 +505,7 @@ def run_all_checks():
     all_results.extend(check_disk())
     all_results.extend(check_temperature())
     all_results.extend(check_power())
+    all_results.extend(check_oom_kills())
     all_results.extend(check_log_sizes())
     all_results.extend(check_ports())
     all_results.extend(check_claude_sessions())
@@ -491,12 +530,19 @@ def save_state(state):
     state_path.write_text(json.dumps(state, indent=2) + "\n")
 
 
+# Sent on every check that finds them, cooldown or not. An oom-kill or power WARN is about new events only,
+# and the count is already marked as seen. The responder counts temperature CRITs (3 in 2h), so heat that
+# stays has to be sent each time or it counts as one.
+EVERY_TIME = {("oom-kill", WARN), ("power", WARN), ("temperature", CRIT)}
+
+
 def should_alert(name, severity, state):
     """Decide if we should send an alert for this check result.
 
     Returns (should_send, reason) tuple.
     - New problem: always alert
     - Severity escalation (WARN→CRIT): alert (bypass cooldown)
+    - A finding in EVERY_TIME: always alert
     - Same severity, within cooldown: suppress
     - Recovery (was WARN/CRIT, now OK): alert (recovery notification)
     """
@@ -508,6 +554,9 @@ def should_alert(name, severity, state):
             # Recovery — was previously alerting
             return True, "recovery"
         return False, "ok"
+
+    if (name, severity) in EVERY_TIME:
+        return True, "every time"
 
     prev = state.get(name)
     if prev is None:

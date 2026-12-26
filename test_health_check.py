@@ -62,6 +62,59 @@ class MemoryHolders(unittest.TestCase):
         self.assertTrue(hc.memory_holders(sample_s=0)["by_process"])
 
 
+class OomKills(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.proc = Path(t.name) / "proc"
+        (self.proc / "sys/kernel/random").mkdir(parents=True)
+        self.seen = Path(t.name) / "ops" / "seen"
+        p = mock.patch.object(hc, "OOM_SEEN", self.seen)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def check(self, kills, boot="b1"):
+        (self.proc / "vmstat").write_text(f"pswpin 1\noom_kill {kills}\n")
+        (self.proc / "sys/kernel/random/boot_id").write_text(boot + "\n")
+        [r] = hc.check_oom_kills(self.proc)
+        return r["severity"], r["detail"].split()[0]
+
+    def test_each_new_kill_is_found_once_and_a_reboot_starts_over(self):
+        self.assertEqual(self.check(0), ("OK", "0"))
+        self.assertEqual(self.check(2), ("WARN", "2"))
+        self.assertEqual(self.check(2), ("OK", "2"))
+        self.assertEqual(self.check(3), ("WARN", "1"))
+        self.assertEqual(self.check(1, boot="b2"), ("WARN", "1"))
+
+    def test_a_dry_run_leaves_the_kill_to_be_reported(self):
+        with mock.patch.object(hc, "DRY_RUN", True):
+            self.check(1)
+        self.assertEqual(self.check(1), ("WARN", "1"))
+
+    def test_a_kernel_without_the_counter_is_a_failed_check(self):
+        (self.proc / "vmstat").write_text("pswpin 1\n")
+        self.assertEqual(hc.check_oom_kills(self.proc)[0]["severity"], hc.ERROR)
+
+    def test_the_finding_names_what_was_killed(self):
+        with mock.patch.object(hc, "memory_holders", return_value={}), \
+                mock.patch.object(hc, "oom_victims", return_value=["Killed process 1 (node)"]):
+            got = hc.finding_context(hc.result("oom-kill", hc.WARN))
+        self.assertEqual(got, {"killed": ["Killed process 1 (node)"]})
+
+
+class Cooldown(unittest.TestCase):
+    def due(self, name, severity):
+        return hc.should_alert(name, severity, {name: {"severity": severity, "time": hc.time.time()}})[0]
+
+    def test_new_events_and_lasting_critical_heat_are_sent_every_time(self):
+        for name, severity in (("oom-kill", hc.WARN), ("power", hc.WARN), ("temperature", hc.CRIT)):
+            self.assertTrue(self.due(name, severity), name)
+
+    def test_other_lasting_findings_wait(self):
+        for name, severity in (("temperature", hc.WARN), ("swap", hc.WARN), ("power", hc.CRIT)):
+            self.assertFalse(self.due(name, severity), name)
+
+
 class Report(unittest.TestCase):
     def run_main(self, finding, holders):
         sent = []
