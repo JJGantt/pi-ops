@@ -9,7 +9,7 @@
   ],
   "sync_timers": [],
   "log_files": [
-    "/home/jaredgantt/voice-worker.log"
+    "/home/jaredgantt/data/metrics/health_metrics.jsonl"
   ],
   "thresholds": {
     "mem_warn_mb": 300,
@@ -26,6 +26,6 @@
     "claude_sessions_warn_mb": 1500,
     "claude_sessions_crit_mb": 3000
   },
-  "cooldown_minutes": 30,
+  "cooldown_minutes": 1440,
   "state_file": "/home/jaredgantt/data/ops/state.json"
 }

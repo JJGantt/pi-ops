@@ -38,8 +38,8 @@ echo "  -> $REPO_DIR/.venv"
 
 # 5. Install systemd service and timer
 echo "Installing systemd units..."
-cp "$REPO_DIR/systemd/pi-ops-health.service" /etc/systemd/system/
-cp "$REPO_DIR/systemd/pi-ops-health.timer" /etc/systemd/system/
+UNITS=/home/jaredgantt/repos/pi-config/systemd   # their one copy
+cp "$UNITS/pi-ops-health.service" "$UNITS/pi-ops-health.timer" /etc/systemd/system/
 chmod 644 /etc/systemd/system/pi-ops-health.service
 chmod 644 /etc/systemd/system/pi-ops-health.timer
 systemctl daemon-reload

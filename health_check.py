@@ -196,8 +196,47 @@ def memory_holders(proc=Path("/proc"), limit=12, sample_s=1.0, tmp="/tmp"):
     }
 
 
-def finding_context(r):
+CPU_SEEN = Path(os.path.expanduser("~/data/ops/cpu-seen.json"))
+CGROUPS = Path("/sys/fs/cgroup")
+
+
+def cpu_users(limit=5):
+    """The units and Claude sessions that used the most CPU since the last check, most first, each as
+    [name, average cores]. A hot reading follows what ran in the minutes before it, which may have ended by the
+    time it is read, so this comes from the cgroups' running totals, against the ones the last check left in
+    CPU_SEEN. Empty on the first check after a boot. A session that both began and closed in between is not
+    seen: its cgroup is gone."""
+    used = {}
+    for pattern in ("system.slice/*.service", "system.slice/pi-desk.service/s/*", "user.slice/*/*"):
+        for d in CGROUPS.glob(pattern):
+            try:
+                used[d.name] = int(re.search(r"^usage_usec (\d+)", (d / "cpu.stat").read_text(), re.M).group(1))
+            except (OSError, AttributeError):
+                continue  # closed while listing, or not a cgroup folder
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    now = time.monotonic()
+    try:
+        last = json.loads(CPU_SEEN.read_text())
+    except (FileNotFoundError, ValueError):
+        last = {}
+    if not DRY_RUN and REPORT:
+        CPU_SEEN.parent.mkdir(parents=True, exist_ok=True)
+        CPU_SEEN.write_text(json.dumps({"boot": boot, "at": now, "used": used}))
+    span = now - last.get("at", now)
+    if last.get("boot") != boot or span <= 0:
+        return []
+    cores = {n: (u - min(last["used"].get(n, 0), u)) / 1e6 / span for n, u in used.items()}
+    # pi-desk's own total includes its sessions, which are listed by themselves.
+    if "pi-desk.service" in cores:
+        cores["pi-desk.service"] -= sum(cores[d.name] for d in CGROUPS.glob("system.slice/pi-desk.service/s/*")
+                                        if d.name in cores)
+    return [[n, round(c, 2)] for n, c in sorted(cores.items(), key=lambda kv: -kv[1])[:limit] if c >= 0.01]
+
+
+def finding_context(r, cpu=()):
     """What a finding's report carries beside its message. Failing to gather it never costs the finding."""
+    if r["name"] == "temperature":
+        return {"average_cores_since_last_check": [f"{c}: {n}" for n, c in cpu]}
     if r["name"] not in ("swap", "memory", "oom-kill"):
         return None
     try:
@@ -271,8 +310,10 @@ def check_power():
     try:
         b, c = UNDERVOLT_SEEN.read_text().split()
         seen = int(c) if b == boot else 0
-    except Exception:
+    except FileNotFoundError:
         pass
+    except Exception as e:
+        check_failed("power count", e)
     if n > seen and not DRY_RUN:
         UNDERVOLT_SEEN.parent.mkdir(parents=True, exist_ok=True)
         UNDERVOLT_SEEN.write_text(f"{boot} {n}\n")
@@ -369,7 +410,7 @@ def check_ports():
             try:
                 listening = _listening()
             except Exception as e:
-                return [result("ports", WARN, f"cannot run ss: {e}")]
+                return [check_failed("ports", e)]
         if _open(port, listening):
             results.append(result(f"port:{port}", OK, "listening"))
         else:
@@ -473,13 +514,14 @@ def extract_value(check):
             if "never" in detail:
                 return {"age_min": None}
             return {"age_min": float(detail.split()[0])}
-    except Exception:
-        pass
+    except Exception as e:
+        check_failed(f"{name} value", e)
     return {}
 
 
-def log_metrics(results):
-    """Append one JSONL record with all check results + extracted values."""
+def log_metrics(results, cpu=()):
+    """Append one JSONL record with all check results + extracted values, and what used the CPU.
+    logrotate/claude-services closes the file each month and keeps it compressed."""
     METRICS_FILE.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "ts": datetime.now().isoformat(timespec="seconds"),
@@ -487,6 +529,7 @@ def log_metrics(results):
             {**r, **extract_value(r)}
             for r in results
         ],
+        "cpu": list(cpu),
     }
     with METRICS_FILE.open("a") as f:
         f.write(json.dumps(record) + "\n")
@@ -577,6 +620,23 @@ def should_alert(name, severity, state):
     return True, "repeat"
 
 
+def next_state(state, results, alerted, now):
+    """The state the next check starts from. A finding's `time` is when it was last SENT, so the cooldown runs out
+    while it lasts; `since` is when it began."""
+    new = dict(state)
+    for r in results:
+        name = r["name"]
+        if r["severity"] == ERROR:
+            continue
+        if r["severity"] == OK:
+            new.pop(name, None)
+            continue
+        prev = state.get(name, {})
+        sent = now if name in alerted or not prev else prev.get("time", now)
+        new[name] = {"severity": r["severity"], "time": sent, "since": prev.get("since", prev.get("time", now))}
+    return new
+
+
 def format_alert_message(alerts, recoveries):
     """Build a single batched findings message."""
     lines = []
@@ -617,7 +677,13 @@ def main():
         ops.install(machine="pi", service="pi-ops-health")
 
     all_results = run_all_checks()
-    log_metrics(all_results)
+    try:
+        cpu = cpu_users()
+    except Exception as e:
+        check_failed("cpu", e)
+        cpu = []
+    if not args.dry_run:
+        log_metrics(all_results, cpu)
 
     if args.verbose:
         print(f"Pi Health Check — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -648,15 +714,7 @@ def main():
 
     # Update state (skip on dry-run so it doesn't affect cooldowns)
     if not args.dry_run:
-        now = time.time()
-        for r in all_results:
-            if r["severity"] == ERROR:
-                continue
-            if r["severity"] != OK:
-                state[r["name"]] = {"severity": r["severity"], "time": now}
-            elif r["name"] in state:
-                del state[r["name"]]
-        save_state(state)
+        save_state(next_state(state, all_results, {r["name"] for r in alerts}, time.time()))
 
     # Each finding that is due an alert is an error to the ops responder (health/responder), which groups
     # repeats, starts an agent and notifies the owner. Its own cooldown above decides what is due.
@@ -670,7 +728,7 @@ def main():
             if r["name"] == "temperature" and r["severity"] == WARN:
                 ops.occurrence(message)
             else:
-                ops.report(message, context=finding_context(r))
+                ops.report(message, context=finding_context(r, cpu))
 
     # Send batched alert
     if alerts or recoveries:

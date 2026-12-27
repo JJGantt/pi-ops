@@ -245,7 +245,7 @@ async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
         lines = [f"Active alerts ({len(state)}):"]
         for check_name, info in sorted(state.items()):
             severity = info.get("severity", "?")
-            alert_time = info.get("time", 0)
+            alert_time = info.get("since", info.get("time", 0))
             age_min = (now - alert_time) / 60
             if age_min > 1440:
                 age_str = f"{age_min / 1440:.1f} days"

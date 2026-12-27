@@ -115,11 +115,81 @@ class Cooldown(unittest.TestCase):
             self.assertFalse(self.due(name, severity), name)
 
 
+class LastingFinding(unittest.TestCase):
+    def test_it_is_sent_again_once_the_cooldown_runs_out_and_keeps_when_it_began(self):
+        disk, wait = hc.result("disk", hc.WARN, "85%"), hc.CONFIG["cooldown_minutes"] * 60
+        state, sent = {}, []
+        for tick in range(0, int(wait * 2.5), 300):
+            with mock.patch.object(hc.time, "time", return_value=1e9 + tick):
+                due = hc.should_alert("disk", hc.WARN, state)[0]
+            if due:
+                sent.append(tick)
+            state = hc.next_state(state, [disk], {"disk"} if due else set(), 1e9 + tick)
+        self.assertEqual(sent, [0, wait, 2 * wait])
+        self.assertEqual(state["disk"]["since"], 1e9)
+
+    def test_recovering_clears_it_and_a_check_that_could_not_run_leaves_it(self):
+        state = hc.next_state({}, [hc.result("disk", hc.WARN)], {"disk"}, 5)
+        self.assertEqual(hc.next_state(state, [hc.result("disk", hc.ERROR)], set(), 6), state)
+        self.assertEqual(hc.next_state(state, [hc.result("disk", hc.OK)], set(), 6), {})
+
+
+class CpuUsers(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.root = Path(t.name)
+        for name, value in (("CGROUPS", self.root), ("CPU_SEEN", self.root / "ops" / "seen.json"), ("REPORT", True)):
+            p = mock.patch.object(hc, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def users(self, at, **cores_s):
+        for name, seconds in cores_s.items():
+            d = self.root / "system.slice" / {"desk": "pi-desk.service", "web": "web.service"}.get(
+                name, f"pi-desk.service/s/{name}")
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "cpu.stat").write_text(f"usage_usec {int(seconds * 1e6)}\nuser_usec 1\n")
+        with mock.patch.object(hc.time, "monotonic", return_value=at):
+            return hc.cpu_users()
+
+    def test_what_ran_since_the_last_check_busiest_first_with_sessions_apart_from_their_host(self):
+        self.assertEqual(self.users(100, desk=50, web=10, hub1=40), [])
+        self.assertEqual(self.users(400, desk=1010, web=40, hub1=940), [["hub1", 3.0], ["pi-desk.service", 0.2],
+                                                                      ["web.service", 0.1]])
+
+    def test_a_service_that_restarted_counts_from_nothing(self):
+        self.users(100, web=900)
+        self.assertEqual(self.users(200, web=5), [])
+        self.assertEqual(self.users(300, web=105), [["web.service", 1.0]])
+
+    def test_a_session_begun_since_the_last_check_counts(self):
+        self.users(100, web=1)
+        self.assertEqual(self.users(200, web=1, hub2=150), [["hub2", 1.5]])
+
+    def test_a_damaged_record_starts_over(self):
+        self.users(100, web=1)
+        hc.CPU_SEEN.write_text("{")
+        self.assertEqual(self.users(200, web=90), [])
+
+    def test_reads_this_machine(self):
+        with mock.patch.object(hc, "CGROUPS", Path("/sys/fs/cgroup")):
+            hc.cpu_users()
+            self.assertGreater(len(hc.json.loads(hc.CPU_SEEN.read_text())["used"]), 3)
+
+
+class CheckThatCannotRun(unittest.TestCase):
+    def test_ports_that_cannot_be_read_again_are_a_failed_check(self):
+        with mock.patch.object(hc, "_listening", side_effect=["", OSError("no ss")]), mock.patch.object(hc.time, "sleep"):
+            self.assertEqual(hc.check_ports()[0]["severity"], hc.ERROR)
+
+
 class Report(unittest.TestCase):
     def run_main(self, finding, holders):
         sent = []
         with mock.patch.object(hc, "run_all_checks", lambda: [finding]), \
              mock.patch.object(hc, "memory_holders", holders), \
+             mock.patch.object(hc, "cpu_users", lambda: [["hub1", 3.0]]), \
              mock.patch.object(hc, "log_metrics"), mock.patch.object(hc, "save_state"), \
              mock.patch.object(hc, "load_state", dict), mock.patch.object(sys, "argv", ["health_check.py"]), \
              mock.patch("builtins.print"), \
@@ -132,6 +202,11 @@ class Report(unittest.TestCase):
         f = hc.result("swap", hc.WARN, "86.4% used (1769 / 2048 MB)")
         self.assertEqual(self.run_main(f, lambda: {"by_unit": ["x"]}),
                          [("swap [WARN]: 86.4% used (1769 / 2048 MB)", {"by_unit": ["x"]})])
+
+    def test_heat_names_what_used_the_cpu(self):
+        f = hc.result("temperature", hc.CRIT, "81.0°C")
+        self.assertEqual(self.run_main(f, lambda: {}),
+                         [("temperature [CRIT]: 81.0°C", {"average_cores_since_last_check": ["3.0: hub1"]})])
 
     def test_another_finding_does_not(self):
         f = hc.result("disk", hc.CRIT, "91%")

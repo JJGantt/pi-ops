@@ -1,14 +1,12 @@
-/home/jaredgantt/pi-server/server.log
-/home/jaredgantt/tv-dashboard/tv-server.log
-/home/jaredgantt/data/logs/summarizer.log
-/home/jaredgantt/ambient/ambient.log
+# The readings pi-ops takes every five minutes: a file a month, compressed, three years kept.
+/home/jaredgantt/data/metrics/health_metrics.jsonl
 {
-    weekly
-    rotate 4
+    monthly
+    rotate 36
     compress
-    delaycompress
-    copytruncate
+    dateext
     missingok
     notifempty
-    su root root
+    create 600 jaredgantt jaredgantt
+    su jaredgantt jaredgantt
 }
