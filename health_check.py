@@ -623,7 +623,8 @@ def should_alert(name, severity, state):
 def next_state(state, results, alerted, now):
     """The state the next check starts from. A finding's `time` is when it was last SENT, so the cooldown runs out
     while it lasts; `since` is when it began."""
-    new = dict(state)
+    checked = {r["name"] for r in results}
+    new = {name: v for name, v in state.items() if name in checked}   # a check since removed leaves nothing behind
     for r in results:
         name = r["name"]
         if r["severity"] == ERROR:

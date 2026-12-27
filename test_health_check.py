@@ -134,6 +134,11 @@ class LastingFinding(unittest.TestCase):
         self.assertEqual(hc.next_state(state, [hc.result("disk", hc.OK)], set(), 6), {})
 
 
+    def test_a_check_since_removed_leaves_nothing_behind(self):
+        old = {"svc:gone": {"severity": hc.CRIT, "time": 1}}
+        self.assertEqual(hc.next_state(old, [hc.result("disk", hc.OK)], set(), 6), {})
+
+
 class CpuUsers(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
