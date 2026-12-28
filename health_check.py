@@ -266,6 +266,47 @@ def check_disk():
     return [result("disk", OK, detail)]
 
 
+DISK_SEEN = Path(os.path.expanduser("~/data/ops/disk-io-seen"))
+
+
+def check_disk_stall(proc=Path("/proc"), dev=None):
+    """The root disk kept busy since the last check while hardly any data moved: a USB stick that has stopped
+    answering, which otherwise shows only as other services' timeouts. Read from the kernel's own counters for
+    the device "/" is on, against the last real run's (kept with the boot id and uptime in DISK_SEEN)."""
+    try:
+        dev = os.stat("/").st_dev if dev is None else dev
+        rows = [line.split() for line in (proc / "diskstats").read_text().splitlines()]
+        f = next((r for r in rows if r[:2] == [str(os.major(dev)), str(os.minor(dev))]), None)
+        if f is None:
+            raise LookupError("the device / is on is not in diskstats")
+        sectors, busy_ms = int(f[5]) + int(f[9]), int(f[12])
+        up = float((proc / "uptime").read_text().split()[0])
+        boot = (proc / "sys/kernel/random/boot_id").read_text().strip()
+    except Exception as e:
+        return [check_failed("disk-stall", e)]
+    prev = None
+    try:
+        b, u, sec, ms = DISK_SEEN.read_text().split()
+        prev = (float(u), int(sec), int(ms)) if b == boot else None
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        check_failed("disk-stall last reading", e)
+    if REPORT:
+        DISK_SEEN.parent.mkdir(parents=True, exist_ok=True)
+        DISK_SEEN.write_text(f"{boot} {up} {sectors} {busy_ms}\n")
+    if prev is None or up - prev[0] < 60:
+        return [result("disk-stall", OK, "no earlier reading to compare with")]
+    secs = up - prev[0]
+    busy = min(100.0, (busy_ms - prev[2]) % 2**32 / 10 / secs)   # the kernel's counter is 32 bits
+    rate = (sectors - prev[1]) * 512 / 1e6 / secs                # diskstats counts 512-byte sectors
+    detail = f"busy {busy:.0f}% of {secs:.0f} s, {rate:.2f} MB/s"
+    t = CONFIG["thresholds"]
+    if busy >= t["disk_stall_busy_pct"] and rate < t["disk_stall_mb_s"]:
+        return [result("disk-stall", WARN, detail)]
+    return [result("disk-stall", OK, detail)]
+
+
 def check_temperature():
     """Check CPU temperature via vcgencmd."""
     try:
@@ -494,6 +535,10 @@ def extract_value(check):
             pct = float(detail.split("%")[0])
             inner = detail.split("(")[1].split(")")[0].split("/")
             return {"disk_pct": pct, "disk_used_gb": float(inner[0].strip()), "disk_total_gb": float(inner[1].strip().split()[0])}
+        if name == "disk-stall":
+            # "busy 12% of 300 s, 0.40 MB/s"
+            m = re.match(r"busy (\d+)% of \d+ s, ([\d.]+) MB/s", detail)
+            return {"disk_busy_pct": float(m[1]), "disk_mb_s": float(m[2])} if m else {}
         if name == "temperature":
             # "57.1°C"
             return {"temp_c": float(detail.replace("°C", ""))}
@@ -546,6 +591,7 @@ def run_all_checks():
     all_results.extend(check_memory())
     all_results.extend(check_swap())
     all_results.extend(check_disk())
+    all_results.extend(check_disk_stall())
     all_results.extend(check_temperature())
     all_results.extend(check_power())
     all_results.extend(check_oom_kills())
@@ -573,10 +619,13 @@ def save_state(state):
     state_path.write_text(json.dumps(state, indent=2) + "\n")
 
 
-# Sent on every check that finds them, cooldown or not. An oom-kill or power WARN is about new events only,
-# and the count is already marked as seen. The responder counts temperature CRITs (3 in 2h), so heat that
+# Sent on every check that finds them, cooldown or not. An oom-kill, power or disk-stall WARN is
+# about what happened since the last check only. The responder counts temperature CRITs (3 in 2h), so heat that
 # stays has to be sent each time or it counts as one.
-EVERY_TIME = {("oom-kill", WARN), ("power", WARN), ("temperature", CRIT)}
+EVERY_TIME = {("oom-kill", WARN), ("power", WARN), ("disk-stall", WARN), ("temperature", CRIT)}
+
+# Counted by the responder against a watch instead of opening an incident each (why: main()).
+AS_OCCURRENCE = {("temperature", WARN), ("disk-stall", WARN)}
 
 
 def should_alert(name, severity, state):
@@ -722,11 +771,12 @@ def main():
     # A temperature WARN is the exception: the Pi has no fan, and a burst of process starts (a Claude
     # session launching its MCP servers) lifts one 5-minute sample just past temp_warn_c, gone on the
     # next tick and well short of the 80°C throttle point. It is sent as an occurrence, which the
-    # responder counts against its watch; CRIT stays an error.
+    # responder counts against its watch; CRIT stays an error. A disk stall is one too: a build or a boot can
+    # hold the stick for one check, and the watch raises it when it keeps happening.
     if not args.dry_run:
         for r in alerts:
             message = f"{r['name']} [{r['severity']}]: {r['detail']}"
-            if r["name"] == "temperature" and r["severity"] == WARN:
+            if (r["name"], r["severity"]) in AS_OCCURRENCE:
                 ops.occurrence(message)
             else:
                 ops.report(message, context=finding_context(r, cpu))

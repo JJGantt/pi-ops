@@ -102,6 +102,57 @@ class OomKills(unittest.TestCase):
         self.assertEqual(got, {"killed": ["Killed process 1 (node)"]})
 
 
+class DiskStall(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.root = Path(t.name)
+        self.seen = self.root / "ops" / "disk-io-seen"
+        self.report = mock.Mock()
+        for target, name, value in ((hc, "DISK_SEEN", self.seen), (hc, "REPORT", True), (hc.ops, "report", self.report)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def check(self, up, sectors, busy_ms, boot="b1"):
+        (self.root / "sys/kernel/random").mkdir(parents=True, exist_ok=True)
+        (self.root / "sys/kernel/random/boot_id").write_text(boot + "\n")
+        (self.root / "uptime").write_text(f"{up} 1.0\n")
+        (self.root / "diskstats").write_text(
+            "   8       0 sda 9 9 999999 9 9 9 999999 9 9 999999 9 0 0 0 0 0 0\n"
+            f"   8       2 sda2 1 0 {sectors} 5 1 0 0 5 0 {busy_ms} 10 0 0 0 0 0 0\n")
+        return hc.check_disk_stall(self.root, dev=hc.os.makedev(8, 2))[0]
+
+    def test_busy_with_hardly_any_data_is_a_stall_each_time_and_busy_moving_data_is_not(self):
+        self.assertEqual(self.check(100, 0, 0)["severity"], hc.OK)
+        r = self.check(400, 20000, 290_000)
+        self.assertEqual((r["severity"], r["detail"]), (hc.WARN, "busy 97% of 300 s, 0.03 MB/s"))
+        self.assertEqual(hc.extract_value(r), {"disk_busy_pct": 97.0, "disk_mb_s": 0.03})
+        self.assertEqual(self.check(700, 40000, 580_000)["severity"], hc.WARN)
+        self.assertEqual(self.check(1000, 6_040_000, 870_000)["severity"], hc.OK)   # 10 MB/s
+        self.assertEqual(self.check(1300, 6_040_000, 880_000)["severity"], hc.OK)   # idle
+        lasting = {"disk-stall": {"severity": hc.WARN, "time": hc.time.time()}}
+        self.assertTrue(hc.should_alert("disk-stall", hc.WARN, lasting)[0])
+        self.assertIn(("disk-stall", hc.WARN), hc.AS_OCCURRENCE)
+
+    def test_a_reboot_starts_over_and_a_look_without_reporting_moves_nothing(self):
+        self.check(100, 0, 0)
+        self.assertEqual(self.check(500, 0, 399_000, boot="b2")["severity"], hc.OK)
+        before = self.seen.read_text()
+        with mock.patch.object(hc, "REPORT", False):
+            self.assertEqual(self.check(900, 0, 798_000, boot="b2")["severity"], hc.WARN)
+        self.assertEqual(self.seen.read_text(), before)
+
+    def test_a_counter_that_wrapped_is_still_read(self):
+        self.check(100, 0, 2**32 - 1000)
+        self.assertEqual(self.check(400, 0, 2000)["detail"], "busy 1% of 300 s, 0.00 MB/s")
+
+    def test_a_disk_that_cannot_be_read_is_a_failed_check(self):
+        self.check(100, 0, 0)
+        self.assertEqual(hc.check_disk_stall(self.root, dev=hc.os.makedev(9, 9))[0]["severity"], hc.ERROR)
+        self.report.assert_called_once()
+
+
 class Cooldown(unittest.TestCase):
     def due(self, name, severity):
         return hc.should_alert(name, severity, {name: {"severity": severity, "time": hc.time.time()}})[0]

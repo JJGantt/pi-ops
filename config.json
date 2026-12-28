@@ -18,6 +18,8 @@
     "swap_crit_pct": 95,
     "disk_warn_pct": 80,
     "disk_crit_pct": 90,
+    "disk_stall_busy_pct": 80,
+    "disk_stall_mb_s": 1,
     "temp_warn_c": 72,
     "temp_crit_c": 78,
     "log_warn_mb": 50,
