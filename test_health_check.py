@@ -239,6 +239,23 @@ class CheckThatCannotRun(unittest.TestCase):
         with mock.patch.object(hc, "_listening", side_effect=["", OSError("no ss")]), mock.patch.object(hc.time, "sleep"):
             self.assertEqual(hc.check_ports()[0]["severity"], hc.ERROR)
 
+    def test_a_command_that_timed_out_names_what_was_waiting_on_the_disk(self):
+        with tempfile.TemporaryDirectory() as t:
+            for pid, state, args in (("7", "D", "pip\0install\0"), ("8", "S", "node\0"), ("9", "D", "")):
+                d = Path(t) / pid
+                d.mkdir()
+                (d / "stat").write_text(f"{pid} (a) b) {state} 1 1")
+                (d / "cmdline").write_text(args)
+                (d / "cgroup").write_text("0::/system.slice/hub-x\n")
+            waiting = hc.waiting_on_disk(Path(t))
+        self.assertEqual(waiting, ["7 pip install [hub-x]"])
+        sent = []
+        with mock.patch.object(hc, "REPORT", True), mock.patch.object(hc, "waiting_on_disk", lambda: waiting), \
+             mock.patch.object(hc.ops, "report", lambda m, context=None, stack=None: sent.append(context)):
+            hc.check_failed("power", hc.subprocess.TimeoutExpired("journalctl", 15))
+            hc.check_failed("power", OSError("x"))
+        self.assertEqual(sent, [{"check": "power", "waiting_on_disk": waiting}, {"check": "power"}])
+
 
 class Report(unittest.TestCase):
     def run_main(self, finding, holders):

@@ -44,11 +44,29 @@ def result(name, severity, detail=""):
     return {"name": name, "severity": severity, "detail": detail}
 
 
+def waiting_on_disk(proc=Path("/proc"), limit=12):
+    """The processes blocked on the disk right now (state D), with their cgroup: what a command that timed out was
+    queued behind. Kernel threads are left out, since they only carry out what a process wrote."""
+    out = []
+    for d in proc.glob("[0-9]*"):
+        try:
+            state = (d / "stat").read_text().rsplit(")", 1)[1].split()[0]
+            args = (d / "cmdline").read_text().replace("\0", " ").strip()
+            if state == "D" and args:
+                out.append(f"{d.name} {args[:160]} [{(d / 'cgroup').read_text().strip().rsplit('/', 1)[-1]}]")
+        except (OSError, IndexError):
+            continue   # it exited while being read
+    return out[:limit]
+
+
 def check_failed(name, e):
-    """The check itself raised: an error to the ops responder, with its stack."""
+    """The check itself raised: an error to the ops responder, with its stack and, for a command that timed out, what
+    was waiting on the disk."""
     if REPORT:
-        ops.report(f"check {name} failed: {type(e).__name__}: {e}", context={"check": name},
-                   stack=traceback.format_exc())
+        context = {"check": name}
+        if isinstance(e, subprocess.TimeoutExpired):
+            context["waiting_on_disk"] = waiting_on_disk()
+        ops.report(f"check {name} failed: {type(e).__name__}: {e}", context=context, stack=traceback.format_exc())
     return result(name, ERROR, f"check failed: {e}")
 
 # ---------------------------------------------------------------------------

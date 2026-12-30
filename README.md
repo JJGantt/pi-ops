@@ -10,7 +10,8 @@ main services are up and listening, and the size of the Claude transcripts and o
   clears and returns is sent again, which is how the responder counts dips across a line. New out-of-memory kills, new under-voltage,
   disk stalls and critical heat are sent on every check (`EVERY_TIME`).
 - **What it carries:** a memory finding lists what holds the memory; a temperature finding lists the units and Claude sessions that
-  used the most CPU since the check before, in average cores (4 is the whole board).
+  used the most CPU since the check before, in average cores (4 is the whole board); a check whose command timed out lists
+  the processes waiting on the disk at that moment.
 - **A disk stall** is the disk `/` is on being busy for `disk_stall_busy_pct` of the time since the last check while moving
   less than `disk_stall_mb_s` MB/s, from `/proc/diskstats`. The two limits are estimates, not measured on the Pi: every
   reading goes into the readings file as `disk_busy_pct` and `disk_mb_s`, which is what to set them from.
